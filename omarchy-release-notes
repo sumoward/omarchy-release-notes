@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Omarchy Release Notes CLI backend for the sumoward.release-notes plugin.
+
+Fetches Omarchy GitHub releases, compares them against the locally installed
+Omarchy version, summarizes user-facing and breaking/config-impacting changes,
+and opens release notes in the browser on demand.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+RELEASES_API_URL = "https://api.github.com/repos/omacom/omarchy/releases?per_page=15"
+RELEASES_WEB_URL = "https://github.com/omacom/omarchy/releases"
+DEFAULT_CACHE_TTL_SECONDS = 1800
+
+BREAKING_PATTERNS = (
+    re.compile(r"\bbreaking\b", re.IGNORECASE),
+    re.compile(r"\bremoved?\b", re.IGNORECASE),
+    re.compile(r"\bdeprecate[ds]?\b", re.IGNORECASE),
+    re.compile(r"\bmigrat(?:e|ion)\b", re.IGNORECASE),
+    re.compile(r"\bmanual(?:ly)?\b", re.IGNORECASE),
+    re.compile(r"\bshell\.json\b", re.IGNORECASE),
+    re.compile(r"\bhyprland(?:\.conf)?\b", re.IGNORECASE),
+    re.compile(r"\bkeybind(?:ing)?s?\b", re.IGNORECASE),
+    re.compile(r"\bconfig(?:uration)?\b", re.IGNORECASE),
+    re.compile(r"\brename[ds]?\b", re.IGNORECASE),
+    re.compile(r"\bdefault(?:s)?\s+changed\b", re.IGNORECASE),
+)
+
+FIX_PATTERNS = (
+    re.compile(r"^fix(?:es|ed)?\b", re.IGNORECASE),
+    re.compile(r"\bbug\b", re.IGNORECASE),
+    re.compile(r"\bcrash(?:es|ed)?\b", re.IGNORECASE),
+    re.compile(r"\bsegfault\b", re.IGNORECASE),
+    re.compile(r"\brestore[ds]?\b", re.IGNORECASE),
+)
+
+TAG_SAFE_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+SEMVER_RE = re.compile(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-?(?:rc|alpha|beta)\.?(\d+))?", re.IGNORECASE)
+
+
+def cache_dir() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return Path(base) / "omarchy-release-notes"
+
+
+def cache_path() -> Path:
+    return cache_dir() / "releases.json"
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".releases.", dir=str(path.parent))
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def parse_version_tuple(version: str) -> tuple[int, int, int, int, int] | None:
+    """Parse version strings like 'v4.6.1', '4.6.1-1', or '4.6.0rc1' into a sortable tuple.
+
+    Stable releases sort higher than pre-releases with the same major.minor.patch.
+    """
+    if not version:
+        return None
+    m = SEMVER_RE.search(version.strip())
+    if not m:
+        return None
+    major = int(m.group(1))
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    is_prerelease = 0 if m.group(4) is not None else 1
+    pre_num = int(m.group(4) or 0)
+    return (major, minor, patch, is_prerelease, pre_num)
+
+
+def detect_installed_version() -> str:
+    env_override = os.environ.get("OMARCHY_RELEASE_NOTES_INSTALLED_VERSION", "").strip()
+    if env_override:
+        return env_override
+
+    for candidate in (
+        Path("/usr/share/omarchy/version"),
+        Path("/etc/omarchy-release"),
+    ):
+        if candidate.is_file():
+            try:
+                raw = candidate.read_text(encoding="utf-8").strip().splitlines()
+                if raw and raw[0].strip():
+                    return raw[0].strip()
+            except OSError:
+                pass
+
+    for cmd in (["pacman", "-Q", "omarchy"], ["omarchy", "--version"]):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=3, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                tokens = res.stdout.strip().split()
+                return tokens[-1]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return "unknown"
+
+
+def clean_markdown_line(line: str) -> str:
+    text = re.sub(r"^\s*[-*+•]\s+", "", line).strip()
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def summarize_release_body(body: str) -> dict[str, list[str]]:
+    """Classify markdown release notes into breaking/config, highlights, and fixes."""
+    breaking: list[str] = []
+    highlights: list[str] = []
+    fixes: list[str] = []
+
+    current_section = "highlights"
+    for raw_line in (body or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip().lower()
+            if any(k in heading for k in ("breaking", "migration", "deprecat", "removed", "upgrade", "config")):
+                current_section = "breaking"
+            elif any(k in heading for k in ("fix", "bug", "patch", "security")):
+                current_section = "fixes"
+            else:
+                current_section = "highlights"
+            continue
+
+        is_bullet = bool(re.match(r"^\s*[-*+•]\s+", raw_line))
+        if not is_bullet:
+            continue
+
+        item = clean_markdown_line(raw_line)
+        if not item or len(item) < 4:
+            continue
+        if len(item) > 180:
+            item = item[:177].rstrip() + "..."
+
+        if current_section == "breaking" or any(p.search(item) for p in BREAKING_PATTERNS):
+            if item not in breaking:
+                breaking.append(item)
+        elif current_section == "fixes" or any(p.search(item) for p in FIX_PATTERNS):
+            if item not in fixes:
+                fixes.append(item)
+        else:
+            if item not in highlights:
+                highlights.append(item)
+
+    return {
+        "breaking": breaking[:10],
+        "highlights": highlights[:12],
+        "fixes": fixes[:10],
+    }
+
+
+def load_cache() -> dict[str, Any] | None:
+    path = cache_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("releases"), list):
+            return data
+    except (OSError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def fetch_releases(force_refresh: bool = False, ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS) -> tuple[list[dict[str, Any]], str, str | None]:
+    """Return (releases, source, error_message)."""
+    cached = load_cache()
+    now = time.time()
+    if cached and not force_refresh:
+        fetched_at = float(cached.get("fetched_at", 0))
+        if (now - fetched_at) < ttl_seconds:
+            return cached["releases"], "cache", None
+
+    headers = {
+        "User-Agent": "omarchy-release-notes/1.0.0",
+        "Accept": "application/vnd.github+json",
+    }
+    if cached and cached.get("etag") and not force_refresh:
+        headers["If-None-Match"] = str(cached["etag"])
+
+    req = urllib.request.Request(RELEASES_API_URL, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+            etag = resp.headers.get("ETag")
+            normalized = []
+            for rel in raw:
+                if not isinstance(rel, dict) or rel.get("draft"):
+                    continue
+                tag = str(rel.get("tag_name") or "").strip()
+                if not tag:
+                    continue
+                body = str(rel.get("body") or "")
+                summary = summarize_release_body(body)
+                html_url = str(rel.get("html_url") or RELEASES_WEB_URL)
+                if not html_url.startswith("https://github.com/"):
+                    html_url = RELEASES_WEB_URL
+                normalized.append(
+                    {
+                        "tag": tag,
+                        "name": str(rel.get("name") or tag),
+                        "published_at": str(rel.get("published_at") or ""),
+                        "prerelease": bool(rel.get("prerelease", False)),
+                        "url": html_url,
+                        "summary": summary,
+                    }
+                )
+            atomic_write_json(
+                cache_path(),
+                {
+                    "fetched_at": now,
+                    "etag": etag,
+                    "releases": normalized,
+                },
+            )
+            return normalized, "network", None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and cached:
+            cached["fetched_at"] = now
+            atomic_write_json(cache_path(), cached)
+            return cached["releases"], "cache-304", None
+        if cached:
+            return cached["releases"], "stale-cache", f"GitHub HTTP {exc.code}"
+        return [], "error", f"GitHub HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        if cached:
+            return cached["releases"], "stale-cache", str(exc)
+        return [], "error", str(exc)
+
+
+def build_status(installed: str, releases: list[dict[str, Any]], source: str, error: str | None) -> dict[str, Any]:
+    stable_releases = [r for r in releases if not r.get("prerelease")]
+    target_list = stable_releases or releases
+    latest = target_list[0] if target_list else None
+
+    installed_tuple = parse_version_tuple(installed)
+    pending: list[dict[str, Any]] = []
+    if installed_tuple is not None:
+        for rel in target_list:
+            rel_tuple = parse_version_tuple(rel.get("tag", ""))
+            if rel_tuple is not None and rel_tuple > installed_tuple:
+                pending.append(rel)
+    elif latest is not None:
+        pending = [latest]
+
+    aggregate_breaking: list[dict[str, str]] = []
+    aggregate_highlights: list[dict[str, str]] = []
+    aggregate_fixes: list[dict[str, str]] = []
+
+    preview_set = pending if pending else ([latest] if latest else [])
+    for rel in preview_set[:5]:
+        tag = rel.get("tag", "")
+        summary = rel.get("summary") or {}
+        for item in summary.get("breaking", []):
+            aggregate_breaking.append({"tag": tag, "text": item})
+        for item in summary.get("highlights", []):
+            aggregate_highlights.append({"tag": tag, "text": item})
+        for item in summary.get("fixes", []):
+            aggregate_fixes.append({"tag": tag, "text": item})
+
+    latest_tag = latest["tag"] if latest else ""
+    pending_count = len(pending)
+    breaking_count = len(aggregate_breaking)
+    up_to_date = installed_tuple is not None and pending_count == 0 and latest is not None
+
+    if error and not releases:
+        bar_text = "Notes (!)"
+        tooltip = f"Could not fetch Omarchy release notes: {error}"
+    elif up_to_date:
+        bar_text = f"{installed} ✓"
+        tooltip = f"Omarchy {installed} is up to date. Left-click for latest release notes, right-click to open GitHub Releases."
+    elif pending_count > 0:
+        warn = f" · {breaking_count} breaking/config" if breaking_count > 0 else ""
+        bar_text = f"{latest_tag} (!)" if breaking_count > 0 else f"{latest_tag} notes"
+        tooltip = f"{pending_count} release(s) ahead of {installed} (latest {latest_tag}{warn}). Left-click to inspect before updating."
+    else:
+        bar_text = latest_tag or "Release Notes"
+        tooltip = "Omarchy Release Notes. Left-click to inspect, right-click to open GitHub Releases."
+
+    return {
+        "installed_version": installed,
+        "latest_version": latest_tag,
+        "latest_url": latest["url"] if latest else RELEASES_WEB_URL,
+        "releases_url": RELEASES_WEB_URL,
+        "up_to_date": up_to_date,
+        "pending_count": pending_count,
+        "breaking_count": breaking_count,
+        "bar_text": bar_text,
+        "tooltip": tooltip,
+        "source": source,
+        "error": error,
+        "breaking": aggregate_breaking[:10],
+        "highlights": aggregate_highlights[:12],
+        "fixes": aggregate_fixes[:10],
+        "releases": [
+            {
+                "tag": r["tag"],
+                "name": r["name"],
+                "published_at": r["published_at"],
+                "url": r["url"],
+                "breaking_count": len((r.get("summary") or {}).get("breaking", [])),
+                "highlights_count": len((r.get("summary") or {}).get("highlights", [])),
+                "fixes_count": len((r.get("summary") or {}).get("fixes", [])),
+            }
+            for r in target_list[:8]
+        ],
+    }
+
+
+def open_url(tag: str | None = None) -> int:
+    url = RELEASES_WEB_URL
+    if tag:
+        if not TAG_SAFE_RE.match(tag):
+            print(f"Invalid release tag: {tag}", file=sys.stderr)
+            return 2
+        url = f"{RELEASES_WEB_URL}/tag/{tag}"
+    try:
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+    except OSError as exc:
+        print(f"Failed to launch xdg-open: {exc}", file=sys.stderr)
+        return 1
+
+
+def launch_update() -> int:
+    for cmd in (
+        ["xdg-terminal-exec", "omarchy-update"],
+        ["omarchy-launch-floating-terminal-with-presentation", "omarchy-update"],
+    ):
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return 0
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(f"Failed to launch updater: {exc}", file=sys.stderr)
+            return 1
+    print("No supported terminal launcher found for omarchy-update.", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="omarchy-release-notes",
+        description="Inspect Omarchy release notes and breaking/config changes before running omarchy-update.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show release status and pre-update change summary")
+    p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_status.add_argument("--refresh", action="store_true", help="Bypass cache and fetch fresh release notes")
+
+    p_open = sub.add_parser("open", help="Open Omarchy GitHub Releases in the browser")
+    p_open.add_argument("--tag", default=None, help="Optional specific release tag to open")
+
+    sub.add_parser("update", help="Launch omarchy-update in a terminal")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "open":
+        return open_url(args.tag)
+
+    if args.command == "update":
+        return launch_update()
+
+    installed = detect_installed_version()
+    releases, source, error = fetch_releases(force_refresh=args.refresh)
+    status = build_status(installed, releases, source, error)
+
+    if args.json:
+        print(json.dumps(status, indent=2))
+        return 0
+
+    print(f"Installed: {status['installed_version']} | Latest: {status['latest_version'] or 'unknown'} | Pending: {status['pending_count']}")
+    if status["breaking"]:
+        print("\nBreaking / Config-Affecting:")
+        for item in status["breaking"]:
+            print(f"  - [{item['tag']}] {item['text']}")
+    if status["highlights"]:
+        print("\nHighlights:")
+        for item in status["highlights"]:
+            print(f"  - [{item['tag']}] {item['text']}")
+    if status["fixes"]:
+        print("\nFixes:")
+        for item in status["fixes"]:
+            print(f"  - [{item['tag']}] {item['text']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
