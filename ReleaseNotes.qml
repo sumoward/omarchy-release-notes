@@ -40,6 +40,7 @@ BarWidget {
     busy = Boolean(forceRefresh)
     statusProcess.command = [root.program].concat(args)
     statusProcess.running = true
+    refreshTimeoutTimer.restart()
   }
 
   function runAction(args) {
@@ -65,6 +66,22 @@ BarWidget {
     onTriggered: root.refresh(false)
   }
 
+  Timer {
+    id: refreshTimeoutTimer
+    interval: 20000
+    repeat: false
+    onTriggered: {
+      if (!statusProcess.running) return
+      statusProcess.running = false
+      root.busy = false
+      root.hasError = true
+      if (root.refreshPending) {
+        root.refreshPending = false
+        Qt.callLater(function() { root.refresh(false) })
+      }
+    }
+  }
+
   Process {
     id: statusProcess
     command: [root.program, "status", "--json"]
@@ -80,6 +97,7 @@ BarWidget {
       }
     }
     onExited: function(exitCode) {
+      refreshTimeoutTimer.stop()
       root.busy = false
       if (exitCode !== 0) root.hasError = true
       if (root.refreshPending) {

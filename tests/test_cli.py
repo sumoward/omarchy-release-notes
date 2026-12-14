@@ -92,6 +92,78 @@ class ReleaseNotesCliTests(unittest.TestCase):
                 mode = os.stat(cli.cache_path()).st_mode & 0o777
                 self.assertEqual(mode, 0o600)
 
+    def test_fetch_releases_rejects_oversized_response(self) -> None:
+        class OversizedResponse:
+            headers = {"Content-Length": "999999"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                return b"x" * (n if n > 0 else 1024)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                with mock.patch.object(cli.urllib.request, "urlopen", return_value=OversizedResponse()):
+                    releases, source, error = cli.fetch_releases(force_refresh=True, max_bytes=128)
+                    self.assertEqual(releases, [])
+                    self.assertEqual(source, "error")
+                    self.assertIn("exceeds 128 bytes", error or "")
+
+    def test_fetch_releases_rejects_oversized_chunked_stream(self) -> None:
+        class ChunkedOversizedResponse:
+            headers = {}
+
+            def __init__(self) -> None:
+                self.reads = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                self.reads += 1
+                if self.reads > 20:
+                    return b""
+                return b"a" * min(64, n if n > 0 else 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                with mock.patch.object(cli.urllib.request, "urlopen", return_value=ChunkedOversizedResponse()):
+                    releases, source, error = cli.fetch_releases(force_refresh=True, max_bytes=100)
+                    self.assertEqual(releases, [])
+                    self.assertEqual(source, "error")
+                    self.assertIn("exceeds 100 bytes", error or "")
+
+    def test_fetch_releases_enforces_total_timeout(self) -> None:
+        import time as _time
+
+        class SlowDripResponse:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                _time.sleep(0.06)
+                return b" "
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                with mock.patch.object(cli.urllib.request, "urlopen", return_value=SlowDripResponse()):
+                    releases, source, error = cli.fetch_releases(force_refresh=True, total_timeout=0.1)
+                    self.assertEqual(releases, [])
+                    self.assertEqual(source, "error")
+                    self.assertIn("total timeout", error or "")
+
 
 if __name__ == "__main__":
     unittest.main()
