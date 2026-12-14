@@ -237,7 +237,8 @@ def _read_bounded_response(
             _set_response_socket_timeout(resp, min(REQUEST_SOCKET_TIMEOUT_SECONDS, remaining))
 
         to_read = min(READ_CHUNK_BYTES, max_bytes - len(buf) + 1)
-        chunk = resp.read(to_read)
+        read_fn = getattr(resp, "read1", resp.read)
+        chunk = read_fn(to_read)
         if not chunk:
             break
         buf.extend(chunk)
