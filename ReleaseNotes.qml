@@ -133,10 +133,10 @@ BarWidget {
 
     Rectangle {
       anchors.fill: parent
-      radius: Commons.Theme.radius
-      color: Commons.Color.surface
+      radius: Commons.Style.cornerRadius
+      color: Commons.Color.popups.background
       border.width: 1
-      border.color: Commons.Color.border
+      border.color: Commons.Style.normalBorderColor
 
       ColumnLayout {
         id: panelContent
@@ -151,15 +151,15 @@ BarWidget {
           Text {
             text: "Omarchy Release Notes"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
-            font.pixelSize: Commons.Theme.fontSize + 2
+            font.family: Commons.Style.fontFamily
+            font.pixelSize: Commons.Style.fontBaseSize + 2
             font.bold: true
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: root.breakingCount > 0 ? Commons.Color.warning : (root.upToDate ? Commons.Color.success : Commons.Color.accent)
+            color: root.breakingCount > 0 ? Commons.Color.warning : (root.upToDate ? Commons.Color.accent : Commons.Color.accent)
             implicitWidth: badgeText.implicitWidth + 14
             implicitHeight: badgeText.implicitHeight + 6
 
@@ -169,9 +169,9 @@ BarWidget {
               text: root.breakingCount > 0
                 ? (root.breakingCount + " config/breaking")
                 : (root.upToDate ? "Up to date" : (root.pendingCount + " pending"))
-              color: Commons.Color.surface
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 2
+              color: Commons.Color.popups.background
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 2
               font.bold: true
             }
           }
@@ -180,8 +180,8 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           implicitHeight: versionGrid.implicitHeight + 14
-          radius: Commons.Theme.radius - 2
-          color: Commons.Color.surfaceVariant
+          radius: Commons.Style.cornerRadius - 2
+          color: Commons.Color.popups.background
 
           GridLayout {
             id: versionGrid
@@ -194,14 +194,14 @@ BarWidget {
             Text {
               text: "Installed"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
             Text {
               text: root.installedVersion
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               font.bold: true
               horizontalAlignment: Text.AlignRight
               Layout.fillWidth: true
@@ -210,14 +210,14 @@ BarWidget {
             Text {
               text: "Latest Release"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
             Text {
               text: root.latestVersion
-              color: root.upToDate ? Commons.Color.success : Commons.Color.accent
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              color: root.upToDate ? Commons.Color.accent : Commons.Color.accent
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               font.bold: true
               horizontalAlignment: Text.AlignRight
               Layout.fillWidth: true
@@ -229,8 +229,8 @@ BarWidget {
           visible: root.breakingList.length > 0
           Layout.fillWidth: true
           implicitHeight: breakingCol.implicitHeight + 14
-          radius: Commons.Theme.radius - 2
-          color: Commons.Color.surfaceVariant
+          radius: Commons.Style.cornerRadius - 2
+          color: Commons.Color.popups.background
           border.width: 1
           border.color: Commons.Color.warning
 
@@ -245,8 +245,8 @@ BarWidget {
             Text {
               text: "Breaking & Config-Affecting Changes"
               color: Commons.Color.warning
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               font.bold: true
             }
 
@@ -258,8 +258,8 @@ BarWidget {
                 wrapMode: Text.WordWrap
                 text: "• [" + modelData.tag + "] " + modelData.text
                 color: Commons.Color.foreground
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 2
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 2
               }
             }
           }
@@ -268,16 +268,16 @@ BarWidget {
         Text {
           text: root.pendingCount > 0 ? "User-Facing Highlights (Pending)" : "Latest Release Highlights"
           color: Commons.Color.muted
-          font.family: Commons.Theme.fontFamily
-          font.pixelSize: Commons.Theme.fontSize - 1
+          font.family: Commons.Style.fontFamily
+          font.pixelSize: Commons.Style.fontBaseSize - 1
           font.bold: true
         }
 
         Rectangle {
           Layout.fillWidth: true
           implicitHeight: Math.max(48, Math.min(180, highlightsCol.implicitHeight + 14))
-          radius: Commons.Theme.radius - 2
-          color: Commons.Color.surfaceVariant
+          radius: Commons.Style.cornerRadius - 2
+          color: Commons.Color.popups.background
           clip: true
 
           ColumnLayout {
@@ -292,8 +292,8 @@ BarWidget {
               visible: root.highlightsList.length === 0 && root.fixesList.length === 0
               text: root.hasError ? "Unable to reach GitHub Releases (offline or rate-limited)." : "No structured bullet items in release notes."
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 2
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 2
               wrapMode: Text.WordWrap
               Layout.fillWidth: true
             }
@@ -306,8 +306,8 @@ BarWidget {
                 wrapMode: Text.WordWrap
                 text: "• [" + modelData.tag + "] " + modelData.text
                 color: Commons.Color.foreground
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 2
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 2
               }
             }
 
@@ -319,8 +319,8 @@ BarWidget {
                 wrapMode: Text.WordWrap
                 text: "• [" + modelData.tag + "] " + modelData.text
                 color: Commons.Color.muted
-                font.family: Commons.Theme.fontFamily
-                font.pixelSize: Commons.Theme.fontSize - 2
+                font.family: Commons.Style.fontFamily
+                font.pixelSize: Commons.Style.fontBaseSize - 2
               }
             }
           }
@@ -339,9 +339,9 @@ BarWidget {
             Text {
               anchors.centerIn: parent
               text: "Open Releases"
-              color: Commons.Color.surface
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              color: Commons.Color.popups.background
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               font.bold: true
             }
 
@@ -356,16 +356,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 32
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: "Run Update"
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
@@ -382,16 +382,16 @@ BarWidget {
             implicitWidth: 74
             implicitHeight: 32
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: root.busy ? "..." : "Refresh"
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
