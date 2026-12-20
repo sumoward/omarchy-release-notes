@@ -164,6 +164,67 @@ class ReleaseNotesCliTests(unittest.TestCase):
                     self.assertEqual(source, "error")
                     self.assertIn("total timeout", error or "")
 
+    def test_fetch_releases_enforces_wall_clock_deadline_during_urlopen(self) -> None:
+        import time as _time
+
+        def stalled_urlopen(*args, **kwargs):
+            _time.sleep(0.5)
+            raise AssertionError("should have timed out before urlopen returned")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                with mock.patch.object(cli.urllib.request, "urlopen", side_effect=stalled_urlopen):
+                    started = _time.monotonic()
+                    releases, source, error = cli.fetch_releases(force_refresh=True, total_timeout=0.1)
+                    elapsed = _time.monotonic() - started
+                    self.assertLess(elapsed, 0.35)
+                    self.assertEqual(releases, [])
+                    self.assertEqual(source, "error")
+                    self.assertIn("total timeout", error or "")
+
+    def test_status_cli_falls_back_to_stale_cache_on_whole_request_deadline(self) -> None:
+        import io
+        import time as _time
+
+        def stalled_urlopen(*args, **kwargs):
+            _time.sleep(0.5)
+            raise AssertionError("should have timed out")
+
+        cached_payload = {
+            "fetched_at": 1,
+            "etag": '"old"',
+            "releases": [
+                {
+                    "tag": "v4.6.1",
+                    "name": "Omarchy 4.6.1",
+                    "published_at": "2026-12-10T00:00:00Z",
+                    "prerelease": False,
+                    "url": "https://github.com/omacom/omarchy/releases/tag/v4.6.1",
+                    "summary": {"breaking": [], "highlights": ["Cached item"], "fixes": []},
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"XDG_CACHE_HOME": tmp, "OMARCHY_RELEASE_NOTES_INSTALLED_VERSION": "4.6.1"}
+            with mock.patch.dict(os.environ, env):
+                cli.atomic_write_json(cli.cache_path(), cached_payload)
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(cli, "TOTAL_FETCH_TIMEOUT_SECONDS", 0.1),
+                    mock.patch.object(cli.urllib.request, "urlopen", side_effect=stalled_urlopen),
+                    mock.patch("sys.stdout", buf),
+                ):
+                    started = _time.monotonic()
+                    rc = cli.main(["status", "--json", "--refresh"])
+                    elapsed = _time.monotonic() - started
+                self.assertEqual(rc, 0)
+                self.assertLess(elapsed, 0.35)
+                out = json.loads(buf.getvalue())
+                self.assertEqual(out["source"], "stale-cache")
+                self.assertEqual(out["latest_version"], "v4.6.1")
+                self.assertIn("total timeout", out["error"] or "")
+
 
 if __name__ == "__main__":
     unittest.main()

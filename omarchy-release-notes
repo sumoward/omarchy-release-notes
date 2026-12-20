@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -211,11 +212,29 @@ def _set_response_socket_timeout(resp: Any, timeout: float) -> None:
             pass
 
 
+def _close_response_quietly(resp: Any) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "close"):
+        try:
+            sock.close()
+        except OSError:
+            pass
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except OSError:
+            pass
+
+
 def _read_bounded_response(
     resp: Any,
     *,
     max_bytes: int = MAX_RESPONSE_BYTES,
     deadline: float | None = None,
+    cancelled: threading.Event | None = None,
 ) -> bytes:
     headers = getattr(resp, "headers", None)
     if headers is not None:
@@ -230,6 +249,8 @@ def _read_bounded_response(
 
     buf = bytearray()
     while True:
+        if cancelled is not None and cancelled.is_set():
+            raise TimeoutError("Release notes fetch exceeded total timeout")
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -239,6 +260,8 @@ def _read_bounded_response(
         to_read = min(READ_CHUNK_BYTES, max_bytes - len(buf) + 1)
         read_fn = getattr(resp, "read1", resp.read)
         chunk = read_fn(to_read)
+        if cancelled is not None and cancelled.is_set():
+            raise TimeoutError("Release notes fetch exceeded total timeout")
         if not chunk:
             break
         buf.extend(chunk)
@@ -247,14 +270,77 @@ def _read_bounded_response(
     return bytes(buf)
 
 
+def _perform_http_fetch(
+    req: urllib.request.Request,
+    *,
+    max_bytes: int,
+    total_timeout: float,
+) -> tuple[bytes, str | None]:
+    """Execute the full HTTP request (connect, headers, redirects, body) under a wall-clock deadline."""
+    if total_timeout <= 0:
+        raise TimeoutError("Release notes fetch exceeded total timeout")
+
+    deadline = time.monotonic() + total_timeout
+    done = threading.Event()
+    cancelled = threading.Event()
+    lock = threading.Lock()
+    state: dict[str, Any] = {"resp": None, "result": None, "error": None}
+
+    def _worker() -> None:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or cancelled.is_set():
+                raise TimeoutError("Release notes fetch exceeded total timeout")
+            connect_timeout = min(REQUEST_SOCKET_TIMEOUT_SECONDS, max(0.05, remaining))
+            resp = urllib.request.urlopen(req, timeout=connect_timeout)
+            with lock:
+                state["resp"] = resp
+                if cancelled.is_set():
+                    _close_response_quietly(resp)
+                    return
+            with resp:
+                body_bytes = _read_bounded_response(
+                    resp,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
+                    cancelled=cancelled,
+                )
+                headers = getattr(resp, "headers", None)
+                etag = headers.get("ETag") if headers is not None else None
+                state["result"] = (body_bytes, etag)
+        except BaseException as exc:
+            if not cancelled.is_set():
+                state["error"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_worker, name="omarchy-release-notes-fetch", daemon=True)
+    worker.start()
+
+    remaining = max(0.0, deadline - time.monotonic())
+    if not done.wait(timeout=remaining):
+        cancelled.set()
+        with lock:
+            active_resp = state.get("resp")
+        if active_resp is not None:
+            _close_response_quietly(active_resp)
+        raise TimeoutError("Release notes fetch exceeded total timeout")
+
+    if state["error"] is not None:
+        raise state["error"]
+    return state["result"]
+
+
 def fetch_releases(
     force_refresh: bool = False,
     ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
     *,
     max_bytes: int = MAX_RESPONSE_BYTES,
-    total_timeout: float = TOTAL_FETCH_TIMEOUT_SECONDS,
+    total_timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str, str | None]:
     """Return (releases, source, error_message)."""
+    if total_timeout is None:
+        total_timeout = TOTAL_FETCH_TIMEOUT_SECONDS
     cached = load_cache()
     now = time.time()
     if cached and not force_refresh:
@@ -270,46 +356,46 @@ def fetch_releases(
         headers["If-None-Match"] = str(cached["etag"])
 
     req = urllib.request.Request(RELEASES_API_URL, headers=headers)
-    deadline = time.monotonic() + total_timeout
     try:
-        connect_timeout = min(REQUEST_SOCKET_TIMEOUT_SECONDS, max(0.05, deadline - time.monotonic()))
-        with urllib.request.urlopen(req, timeout=connect_timeout) as resp:
-            body_bytes = _read_bounded_response(resp, max_bytes=max_bytes, deadline=deadline)
-            raw = json.loads(body_bytes.decode("utf-8"))
-            if not isinstance(raw, list):
-                raise ValueError("Unexpected release notes payload")
-            etag = resp.headers.get("ETag")
-            normalized = []
-            for rel in raw:
-                if not isinstance(rel, dict) or rel.get("draft"):
-                    continue
-                tag = str(rel.get("tag_name") or "").strip()
-                if not tag:
-                    continue
-                body = str(rel.get("body") or "")
-                summary = summarize_release_body(body)
-                html_url = str(rel.get("html_url") or RELEASES_WEB_URL)
-                if not html_url.startswith("https://github.com/"):
-                    html_url = RELEASES_WEB_URL
-                normalized.append(
-                    {
-                        "tag": tag,
-                        "name": str(rel.get("name") or tag),
-                        "published_at": str(rel.get("published_at") or ""),
-                        "prerelease": bool(rel.get("prerelease", False)),
-                        "url": html_url,
-                        "summary": summary,
-                    }
-                )
-            atomic_write_json(
-                cache_path(),
+        body_bytes, etag = _perform_http_fetch(
+            req,
+            max_bytes=max_bytes,
+            total_timeout=total_timeout,
+        )
+        raw = json.loads(body_bytes.decode("utf-8"))
+        if not isinstance(raw, list):
+            raise ValueError("Unexpected release notes payload")
+        normalized = []
+        for rel in raw:
+            if not isinstance(rel, dict) or rel.get("draft"):
+                continue
+            tag = str(rel.get("tag_name") or "").strip()
+            if not tag:
+                continue
+            body = str(rel.get("body") or "")
+            summary = summarize_release_body(body)
+            html_url = str(rel.get("html_url") or RELEASES_WEB_URL)
+            if not html_url.startswith("https://github.com/"):
+                html_url = RELEASES_WEB_URL
+            normalized.append(
                 {
-                    "fetched_at": now,
-                    "etag": etag,
-                    "releases": normalized,
-                },
+                    "tag": tag,
+                    "name": str(rel.get("name") or tag),
+                    "published_at": str(rel.get("published_at") or ""),
+                    "prerelease": bool(rel.get("prerelease", False)),
+                    "url": html_url,
+                    "summary": summary,
+                }
             )
-            return normalized, "network", None
+        atomic_write_json(
+            cache_path(),
+            {
+                "fetched_at": now,
+                "etag": etag,
+                "releases": normalized,
+            },
+        )
+        return normalized, "network", None
     except urllib.error.HTTPError as exc:
         if exc.code == 304 and cached:
             cached["fetched_at"] = now
