@@ -2,10 +2,12 @@
   "schemaVersion": 1,
   "id": "sumoward.release-notes",
   "name": "Release Notes",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "sumoward",
   "description": "Pre-update Omarchy release notes and breaking/config-change summary right from the bar before running omarchy-update.",
-  "kinds": ["bar-widget"],
+  "kinds": [
+    "bar-widget"
+  ],
   "entryPoints": {
     "barWidget": "ReleaseNotes.qml"
   },
