@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -212,19 +213,14 @@ def _set_response_socket_timeout(resp: Any, timeout: float) -> None:
             pass
 
 
-def _close_response_quietly(resp: Any) -> None:
+def _interrupt_response_socket(resp: Any) -> None:
+    """Best-effort non-blocking socket shutdown so a blocked worker read wakes immediately."""
     fp = getattr(resp, "fp", None)
     raw = getattr(fp, "raw", None)
     sock = getattr(raw, "_sock", None)
-    if sock is not None and hasattr(sock, "close"):
+    if sock is not None and hasattr(sock, "shutdown"):
         try:
-            sock.close()
-        except OSError:
-            pass
-    close_fn = getattr(resp, "close", None)
-    if callable(close_fn):
-        try:
-            close_fn()
+            sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
 
@@ -293,12 +289,11 @@ def _perform_http_fetch(
                 raise TimeoutError("Release notes fetch exceeded total timeout")
             connect_timeout = min(REQUEST_SOCKET_TIMEOUT_SECONDS, max(0.05, remaining))
             resp = urllib.request.urlopen(req, timeout=connect_timeout)
-            with lock:
-                state["resp"] = resp
-                if cancelled.is_set():
-                    _close_response_quietly(resp)
-                    return
             with resp:
+                with lock:
+                    state["resp"] = resp
+                    if cancelled.is_set():
+                        return
                 body_bytes = _read_bounded_response(
                     resp,
                     max_bytes=max_bytes,
@@ -323,7 +318,7 @@ def _perform_http_fetch(
         with lock:
             active_resp = state.get("resp")
         if active_resp is not None:
-            _close_response_quietly(active_resp)
+            _interrupt_response_socket(active_resp)
         raise TimeoutError("Release notes fetch exceeded total timeout")
 
     if state["error"] is not None:
